@@ -256,7 +256,18 @@ pub fn slot_item(m: &Mob, slot: &str) -> Option<LootStack> {
     } else {
         1
     };
-    let mut stack = loot_stack(item?, count as i32);
+    let item = item?;
+    let mut stack = loot_stack(item, count as i32);
+    // A witch's drinking marker is a potion *type* id, not an item: a slot that
+    // holds one (an older save, a mod) gives the potion it stands for.
+    if slot == "mainhand"
+        && m.species() == Species::Witch
+        && item != "minecraft:potion"
+        && super::witch::holds_potion(item)
+    {
+        stack.item = "minecraft:potion".to_owned();
+        stack.potion = Some(item.to_owned());
+    }
     if slot == "body" && m.species() == Species::Wolf {
         stack.damage = m.extra.body_damage();
     }

@@ -280,18 +280,23 @@ fn drink(m: &mut Mob, context: &LoopContext, cx_events: &mut Vec<MobEvent>, targ
         m.extra.using_item -= 1;
         if m.extra.using_item < 0 {
             m.extra.using_item = 0;
-            if let Some(potion) = m.extra.take_slot_id(horizon_items::equipment::MAINHAND) {
-                match potion.as_ref() {
-                    "minecraft:water_breathing" => {
-                        m.add_effect("minecraft:water_breathing", 3600, 0)
-                    }
-                    "minecraft:fire_resistance" => {
-                        m.add_effect("minecraft:fire_resistance", 3600, 0)
-                    }
-                    "minecraft:healing" => m.heal(context, 4.0),
-                    "minecraft:swiftness" => m.add_effect("minecraft:speed", 3600, 0),
-                    _ => {}
+            // Vanilla reads the potion contents of the potion item in the main
+            // hand, not a bare potion type: the hand holds `minecraft:potion`.
+            let potion = m
+                .extra
+                .main_hand_stack()
+                .and_then(|stack| stack.potion().map(str::to_owned));
+            m.extra.set_main_hand(None);
+            match potion.as_deref() {
+                Some("minecraft:water_breathing") => {
+                    m.add_effect("minecraft:water_breathing", 3600, 0)
                 }
+                Some("minecraft:fire_resistance") => {
+                    m.add_effect("minecraft:fire_resistance", 3600, 0)
+                }
+                Some("minecraft:healing") => m.heal(context, 4.0),
+                Some("minecraft:swiftness") => m.add_effect("minecraft:speed", 3600, 0),
+                _ => {}
             }
             m.extra.flag = false;
         }
@@ -319,7 +324,12 @@ fn drink(m: &mut Mob, context: &LoopContext, cx_events: &mut Vec<MobEvent>, targ
         None
     };
     if let Some(p) = potion {
-        m.extra.set_main_hand(Some(p.into()));
+        // Vanilla: `setItemSlot(MAINHAND, PotionContents.createItemStack(Items.POTION,
+        // potion))`, so the marker is a real potion item that can be dropped,
+        // saved and synced; a potion type id is never an item in a slot.
+        m.extra.set_main_hand_stack(Some(
+            crate::items::ItemStack::new("minecraft:potion", 1).with_potion(p),
+        ));
         // PotionItem use duration 32 ticks.
         m.extra.using_item = 32;
         m.extra.flag = true;
@@ -338,8 +348,8 @@ fn witch_sound(m: &mut Mob, events: &mut Vec<MobEvent>, name: &'static str) {
     events.push(MobEvent::Sound(name, m.center(), 1.0, pitch));
 }
 /// `WitchRenderer.extractRenderState`'s `isHoldingPotion`: the main hand holds
-/// a potion, either a drunk one (kept by the potion's name, `drink`) or a
-/// plain potion item.
+/// the potion item the witch drinks; the potion type ids are an older marker
+/// that a save or a mod may still carry.
 pub fn holds_potion(item: &str) -> bool {
     matches!(
         item,
@@ -466,6 +476,100 @@ mod tests {
         assert!(events.is_empty());
         let mut untouched = LegacyRandom::new(11);
         assert_eq!(quiet.random.next_float(), untouched.next_float());
+    }
+
+    /// A witch that dies while drinking drops the potion item it holds, with
+    /// its `potion_contents`, or nothing. A potion *type* id (`minecraft:healing`)
+    /// is not an item: it must never reach a dropped stack, an inventory slot or
+    /// a bundle's contents.
+    #[test]
+    fn a_drinking_witch_never_drops_its_potion_type_as_an_item() {
+        use crate::mobs::drops::{Death, Drop, die};
+        use crate::random_sequences::RandomSequences;
+        use horizon_world::loot::{LootData, PackOverlay};
+
+        let root =
+            std::env::temp_dir().join(format!("horizon-witch-potion-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("data/minecraft/loot_table")).unwrap();
+        std::fs::write(root.join("items.json"), "{}").unwrap();
+        let defaults = horizon_world::item_defaults::read(&root).unwrap();
+        let loot = LootData::load(&root, &PackOverlay::default(), &defaults).unwrap();
+        let death = Death {
+            loot: &loot,
+            damage: None,
+            player: None,
+            player_killed: true,
+            luck: 0.0,
+            vehicle: None,
+            mob_drops: true,
+            world_seed: 0,
+        };
+
+        let mut m = witch();
+        m.random.set_seed(3);
+        m.fluids.eye_in_water = true;
+        m.fire_ticks = 20;
+        m.health = 1.0;
+        m.ai.target = Some(Who::Player);
+        let mut events = Vec::new();
+        for _ in 0..100 {
+            drink(
+                &mut m,
+                crate::test_resources::server_loop_context(),
+                &mut events,
+                true,
+            );
+            if m.extra.flag {
+                break;
+            }
+        }
+        assert!(m.extra.flag, "the witch started drinking");
+        let held = m
+            .extra
+            .slot_stack(horizon_items::equipment::MAINHAND)
+            .cloned()
+            .expect("a drinking witch holds its potion");
+        assert_eq!(&*held.item, "minecraft:potion");
+        let contents = held.potion().map(str::to_owned);
+        assert!(contents.is_some(), "the potion item carries its contents: {held:?}");
+
+        // A chance above 1 drops the slot whatever killed the witch.
+        m.extra.drop_chances = Some(Box::new([2.0; 8]));
+        let (out, _) = die(
+            &mut m,
+            &death,
+            &mut RandomSequences::default(),
+            &mut crate::mobs::world::level_random(7),
+        );
+        for drop in &out {
+            let item = match drop {
+                Drop::Item(stack) => stack.item.as_str(),
+                Drop::Stack(stack) => &*stack.item,
+                _ => continue,
+            };
+            assert!(
+                !holds_potion(item) || item == "minecraft:potion",
+                "a potion type id never drops as an item: {item}"
+            );
+        }
+        let dropped = out.iter().find_map(|d| match d {
+            Drop::Stack(stack) if &*stack.item == "minecraft:potion" => {
+                Some(stack.potion().map(str::to_owned))
+            }
+            _ => None,
+        });
+        assert_eq!(
+            dropped.flatten(),
+            contents,
+            "the dropped potion keeps its contents: {out:?}"
+        );
+
+        // A marker an older save or a mod left is read as the potion it stands
+        // for, so even that one never reaches a drop as a potion type.
+        m.extra.set_main_hand(Some("minecraft:healing".into()));
+        let legacy = crate::mobs::drops::slot_item(&m, "mainhand").unwrap();
+        assert_eq!(legacy.item, "minecraft:potion");
+        assert_eq!(legacy.potion.as_deref(), Some("minecraft:healing"));
     }
 
     /// The hoisted list is exactly the set `is_raider` answers yes for.
